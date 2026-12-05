@@ -1,0 +1,304 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reel judder: chained tweens vs one continuous curve</title>
+<style>
+  :root { color-scheme: dark; --bg: #121417; --panel: #1b1e23; --line: #2c3139; --text: #d9dde3; --dim: #8b929c;
+          --a: #e3a24a; --b: #4fb8a8; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 860px; margin: 0 auto; padding: 28px 20px 40px; }
+  h1 { font-size: 20px; margin: 0 0 8px; font-weight: 600; }
+  p { color: var(--dim); margin: 0 0 16px; max-width: 70ch; }
+  .controls { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; margin-bottom: 20px; }
+  button { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+           padding: 6px 16px; cursor: pointer; }
+  button:hover { border-color: var(--dim); }
+  button:disabled { opacity: .5; cursor: default; }
+  label { color: var(--dim); cursor: pointer; }
+  .reels { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 20px; }
+  figure { margin: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px; }
+  figcaption { font-weight: 600; margin-bottom: 10px; }
+  figcaption span { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 8px; }
+  .reel { display: block; margin: 0 auto 12px; background: #0c0d0f; border-radius: 4px; }
+  .graph { display: block; width: 100%; height: auto; background: #0c0d0f; border-radius: 4px; }
+  output { display: block; margin-top: 8px; color: var(--dim); font: 13px/1.5 ui-monospace, Consolas, monospace; min-height: 4.5em; white-space: pre-line; }
+  .note { margin-top: 18px; font-size: 13px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Chained tweens vs one continuous curve</h1>
+  <p>Both reels run the same spin: same wind-up, acceleration, cruise speed, deceleration and stop request. Left:
+    every phase is an awaited tween, and the cruise is a loop of fixed-distance tweens. Right: one position
+    function, sampled with each frame's own timestamp. The graphs show strip travel on each drawn frame divided
+    by the expected travel at cruise speed (1.0 = speed &times; frame time). Bright bars are cruise frames.</p>
+  <div class="controls">
+    <button id="spin" type="button">Spin</button>
+    <label><input type="checkbox" id="auto" checked> Auto-spin</label>
+    <label><input type="checkbox" id="firstFrameClock"> Tween clock starts on its first frame</label>
+  </div>
+  <div class="reels">
+    <figure>
+      <figcaption><span style="background:var(--a)"></span>Chained awaited tweens</figcaption>
+      <canvas class="reel" id="reelA" width="150" height="270"></canvas>
+      <canvas class="graph" id="graphA" width="640" height="200"></canvas>
+      <output id="statsA">Waiting for the first spin.</output>
+    </figure>
+    <figure>
+      <figcaption><span style="background:var(--b)"></span>One continuous curve</figcaption>
+      <canvas class="reel" id="reelB" width="150" height="270"></canvas>
+      <canvas class="graph" id="graphB" width="640" height="200"></canvas>
+      <output id="statsB">Waiting for the first spin.</output>
+    </figure>
+  </div>
+  <p class="note">"Holds" are cruise frames that moved less than a quarter of the expected distance. The exact
+    pattern on the left depends on your refresh rate and on when the tween clock starts; the right-hand graph
+    should be flat at 1.0 during the cruise on any display.</p>
+</main>
+<script>
+"use strict";
+
+// ---- shared spin parameters (px, ms) ----
+const P = {
+  symbolHeight: 90, speed: 2.4, windupMs: 160, windupPx: 10, accelMs: 260,
+  decelMs: 300, overshootPx: 14, settleMs: 160,
+};
+const STOP_AFTER_MS = 1600;   // stop request, measured from the start of the spin
+const REST_MS = 700;          // pause between auto-spins
+const CHUNK_ROWS = 3;         // chained cruise: one tween per 3 rows
+const STRIP = ["A", "K", "Q", "J", "7", "A", "Q", "K", "J", "10"];
+const COLORS = { A: "#c9604f", K: "#5a86c9", Q: "#9a6cc0", J: "#5aa66b", "10": "#b5a04a", "7": "#d08a3a" };
+
+const linear = (u) => u;
+const quadIn = (u) => u * u;
+const quadOut = (u) => u * (2 - u);
+const sineInOut = (u) => (1 - Math.cos(Math.PI * u)) / 2;
+const smooth = (u) => u * u * (3 - 2 * u);
+
+// ---- right reel: one continuous curve (same logic as reel-plan.ts) ----
+const cruiseStart = (plan) => plan.t0 + plan.p.windupMs + plan.p.accelMs;
+const cruiseStartY = (plan) => plan.y0 + (plan.p.speed * plan.p.accelMs) / 2;
+const startSpin = (p, t0, y0) => ({ p, t0, y0, cruiseEnd: Infinity, target: NaN });
+
+function requestStop(plan, now, extraRows = 0) {
+  const { speed: v, decelMs, overshootPx, settleMs, symbolHeight: h } = plan.p;
+  const cs = cruiseStart(plan);
+  const earliest = Math.max(now, cs);
+  const yNow = cruiseStartY(plan) + v * (earliest - cs);
+  const decelDistance = (v * decelMs) / 2;
+  const target = (Math.ceil((yNow + decelDistance - overshootPx) / h) + extraRows) * h;
+  plan.target = target;
+  plan.cruiseEnd = cs + (target + overshootPx - decelDistance - cruiseStartY(plan)) / v;
+  return plan.cruiseEnd + decelMs + settleMs;
+}
+
+function positionAt(plan, time) {
+  const { speed: v, windupMs: w, windupPx: lift, accelMs: a, decelMs: d, settleMs: s } = plan.p;
+  let t = time - plan.t0;
+  if (t <= 0) return plan.y0;
+  if (t < w) return plan.y0 - (lift * (1 - Math.cos((2 * Math.PI * t) / w))) / 2;
+  t -= w;
+  if (t < a) return plan.y0 + (v * t * t) / (2 * a);
+  t -= a;
+  const yCruise = cruiseStartY(plan);
+  const cruiseMs = plan.cruiseEnd - cruiseStart(plan);
+  if (t < cruiseMs) return yCruise + v * t;
+  t -= cruiseMs;
+  const yDecel = yCruise + v * cruiseMs;
+  if (t < d) return yDecel + v * (t - (t * t) / (2 * d));
+  t -= d;
+  const ySettle = yDecel + (v * d) / 2;
+  if (t < s) return ySettle + (plan.target - ySettle) * smooth(t / s);
+  return plan.target;
+}
+
+// ---- left reel: chained awaited tweens (the pattern that judders) ----
+const tweens = new Set();
+let firstFrameClock = false;
+
+function tween(obj, to, duration, ease) {
+  return new Promise((resolve) => {
+    const from = obj.y;
+    // most tween helpers read the clock when the tween is created (here: in the promise continuation of the
+    // previous tween, after the frame callback); others start it on their first frame
+    const tw = {
+      start: firstFrameClock ? null : performance.now(),
+      update(now) {
+        if (tw.start === null) tw.start = now;
+        const u = duration <= 0 ? 1 : Math.min(1, Math.max(0, (now - tw.start) / duration));
+        obj.y = from + (to - from) * ease(u);
+        if (u >= 1) { tweens.delete(tw); resolve(); }
+      },
+    };
+    tweens.add(tw);
+  });
+}
+
+async function spinChained(reel, stop) {
+  const y0 = reel.y;
+  reel.phase = "start";
+  await tween(reel, y0 - P.windupPx, P.windupMs / 2, sineInOut);
+  await tween(reel, y0, P.windupMs / 2, sineInOut);
+  await tween(reel, y0 + (P.speed * P.accelMs) / 2, P.accelMs, quadIn); // leaves at exactly cruise speed
+  reel.phase = "cruise";
+  const chunk = CHUNK_ROWS * P.symbolHeight;
+  while (!stop.requested) await tween(reel, reel.y + chunk, chunk / P.speed, linear);
+  reel.phase = "stop";
+  const decelDistance = (P.speed * P.decelMs) / 2;
+  const target = Math.ceil((reel.y + decelDistance - P.overshootPx) / P.symbolHeight) * P.symbolHeight;
+  const dist = target + P.overshootPx - reel.y;
+  await tween(reel, target + P.overshootPx, (2 * dist) / P.speed, quadOut); // enters at cruise speed
+  await tween(reel, target, P.settleMs, smooth);
+  reel.phase = "rest";
+}
+
+// ---- drawing ----
+function drawReel(ctx, y) {
+  const { width: w, height: hgt } = ctx.canvas;
+  const h = P.symbolHeight;
+  const len = STRIP.length * h;
+  const off = ((y % len) + len) % len;
+  ctx.clearRect(0, 0, w, hgt);
+  for (let k = 0; k < STRIP.length; k++) {
+    const sy = ((k * h + off) % len) - h;
+    if (sy <= -h || sy >= hgt) continue;
+    const s = STRIP[k];
+    ctx.fillStyle = COLORS[s];
+    ctx.beginPath();
+    ctx.roundRect(14, sy + 8, w - 28, h - 16, 10);
+    ctx.fill();
+    ctx.fillStyle = "#101114";
+    ctx.font = "600 34px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(s, w / 2, sy + h / 2 + 1);
+  }
+  ctx.fillStyle = "rgba(255,255,255,.08)"; // payline
+  ctx.fillRect(0, hgt / 2 - 1, w, 2);
+}
+
+function drawGraph(ctx, samples, color) {
+  const { width: w, height: hgt } = ctx.canvas;
+  const max = 2;
+  const n = 160;
+  const bw = w / n;
+  ctx.clearRect(0, 0, w, hgt);
+  ctx.fillStyle = "rgba(255,255,255,.18)";
+  ctx.fillRect(0, hgt - hgt / max, w, 2); // 1.0 line
+  ctx.font = "20px ui-monospace, Consolas, monospace";
+  ctx.fillStyle = "rgba(255,255,255,.4)";
+  ctx.fillText("1.0", 6, hgt - hgt / max - 8);
+  ctx.fillText("0", 6, hgt - 6);
+  const start = Math.max(0, samples.length - n);
+  for (let i = start; i < samples.length; i++) {
+    const { r, cruise } = samples[i];
+    const bh = Math.max(1, (Math.min(max, Math.max(0, r)) / max) * hgt);
+    ctx.globalAlpha = cruise ? 1 : 0.3;
+    ctx.fillStyle = color;
+    ctx.fillRect((i - start) * bw, hgt - bh, Math.max(1, bw - 1), bh);
+  }
+  ctx.globalAlpha = 1;
+}
+
+function summary(samples) {
+  const c = samples.filter((s) => s.cruise).map((s) => s.r);
+  if (!c.length) return null;
+  return { frames: c.length, min: Math.min(...c), max: Math.max(...c), holds: c.filter((r) => r < 0.25).length };
+}
+
+const fmt = (s) => s
+  ? `cruise frames ${s.frames}\ntravel / expected: min ${s.min.toFixed(2)}  max ${s.max.toFixed(2)}\nholds (< 0.25): ${s.holds}`
+  : "no cruise frames yet";
+
+// ---- one frame loop drives both reels with the frame's own timestamp ----
+const ctxA = document.getElementById("reelA").getContext("2d");
+const ctxB = document.getElementById("reelB").getContext("2d");
+const gA = document.getElementById("graphA").getContext("2d");
+const gB = document.getElementById("graphB").getContext("2d");
+const outA = document.getElementById("statsA");
+const outB = document.getElementById("statsB");
+const spinBtn = document.getElementById("spin");
+const autoBox = document.getElementById("auto");
+const clockBox = document.getElementById("firstFrameClock");
+
+const reelA = { y: 0, phase: "rest" };
+let planB = null;
+let spin = null;           // { t0, stop, stopAt, doneA, doneB, samplesA, samplesB }
+let lastFrame = null;      // { t, yA, yB }
+let nextAutoAt = 0;
+const history = { A: [], B: [] };  // graph samples across spins
+const results = [];        // per-spin summaries, for tests: window.__reelDemo
+
+if (matchMedia("(prefers-reduced-motion: reduce)").matches) autoBox.checked = false;
+clockBox.addEventListener("change", () => { firstFrameClock = clockBox.checked; });
+
+function startBoth(now) {
+  if (spin && !(spin.doneA && spin.doneB)) return;
+  const stop = { requested: false };
+  spin = { t0: now, stop, stopAt: now + STOP_AFTER_MS, doneA: false, doneB: false, samplesA: [], samplesB: [] };
+  planB = startSpin(P, now, positionB(now));
+  spinChained(reelA, stop).then(() => { spin.doneA = true; });
+  spinBtn.disabled = true;
+}
+
+function positionB(now) { return planB ? positionAt(planB, now) : 0; }
+
+spinBtn.addEventListener("click", () => startBoth(performance.now()));
+
+function frame(now) {
+  // 1. advance everything with THIS frame's timestamp
+  for (const tw of [...tweens]) tw.update(now);
+  if (spin && !spin.stop.requested && now >= spin.stopAt) {
+    spin.stop.requested = true;
+    requestStop(planB, now);
+  }
+  const yA = reelA.y;
+  const yB = positionB(now);
+  if (spin && !spin.doneB && planB && Number.isFinite(planB.cruiseEnd) &&
+      now >= planB.cruiseEnd + P.decelMs + P.settleMs) spin.doneB = true;
+
+  // 2. measure travel since the previous drawn frame
+  if (spin && lastFrame) {
+    const dt = now - lastFrame.t;
+    if (dt > 0 && dt < 100) {
+      const expected = P.speed * dt;
+      const cs = cruiseStart(planB);
+      const sA = { r: (yA - lastFrame.yA) / expected, cruise: reelA.phase === "cruise" && lastFrame.phaseA === "cruise" };
+      const sB = { r: (yB - lastFrame.yB) / expected, cruise: lastFrame.t >= cs && now <= planB.cruiseEnd };
+      if (!spin.doneA || reelA.phase !== "rest") { spin.samplesA.push(sA); history.A.push(sA); }
+      if (!spin.doneB) { spin.samplesB.push(sB); history.B.push(sB); }
+    }
+  }
+  lastFrame = { t: now, yA, yB, phaseA: reelA.phase };
+  if (history.A.length > 400) history.A.splice(0, history.A.length - 400);
+  if (history.B.length > 400) history.B.splice(0, history.B.length - 400);
+
+  // 3. draw
+  drawReel(ctxA, yA);
+  drawReel(ctxB, yB);
+  drawGraph(gA, history.A, "#e3a24a");
+  drawGraph(gB, history.B, "#4fb8a8");
+
+  // 4. spin bookkeeping
+  if (spin && spin.doneA && spin.doneB && !spin.reported) {
+    spin.reported = true;
+    const a = summary(spin.samplesA);
+    const b = summary(spin.samplesB);
+    results.push({ chained: a, continuous: b });
+    outA.textContent = fmt(a);
+    outB.textContent = fmt(b);
+    spinBtn.disabled = false;
+    nextAutoAt = now + REST_MS;
+  }
+  if (autoBox.checked && (!spin || spin.reported) && now >= nextAutoAt) startBoth(now);
+  requestAnimationFrame(frame);
+}
+
+window.__reelDemo = { results, params: P };
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

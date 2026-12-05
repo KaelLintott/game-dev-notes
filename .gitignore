@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# outputs of the Wan tools
+jobs.jsonl
+*_frames/
+*_sheet.jpg
+*.mp4
+*.webm
+
+# Node / TypeScript
+node_modules/
+*.js.map
+examples/*.js
+
+# OS / editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

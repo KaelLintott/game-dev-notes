@@ -1,0 +1,18 @@
+Article text: Creative Commons Attribution 4.0 International (CC BY 4.0)
+
+Copyright 2026 Kael Lintott
+
+The prose in the articles/ folder and in README.md is licensed under the Creative Commons Attribution 4.0
+International License. You may share and adapt it for any purpose, including commercially, as long as you give
+appropriate credit, provide a link to the licence, and indicate if changes were made.
+
+Summary:    https://creativecommons.org/licenses/by/4.0/
+Legal code: https://creativecommons.org/licenses/by/4.0/legalcode
+
+Suggested attribution: "From game-dev-notes by Kael Lintott, CC BY 4.0", with a link to the original article.
+
+Code is not covered by this file. All source code in this repository (tools/, examples/, and code samples inside the
+articles) is licensed under the Apache License, Version 2.0; see LICENSE and NOTICE.
+
+Quoted material from third parties (vendor terms, licence text, posts and reviews cited in the articles) remains
+the property of its owners and is quoted for commentary with a link to the source; it is not relicensed here.
